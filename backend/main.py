@@ -1,12 +1,13 @@
 from typing import Literal
-
+import time
+from collections import defaultdict, deque
+from threading import Lock
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from langchain.chat_models import init_chat_model
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from pydantic import BaseModel
-from dotenv import load_dotenv
 
 load_dotenv()
 model = init_chat_model("groq:openai/gpt-oss-20b", temperature=0.9)
@@ -37,12 +38,39 @@ class ChatRequest(BaseModel):
     messages: list[Message]
 
 
+PER_MINUTE = 10   # per visitor
+PER_DAY = 500     # all visitors together
+
+visitor_hits = defaultdict(deque)
+all_hits = deque()
+lock = Lock()
+
+
+def check_quota(ip: str):
+    now = time.time()
+    with lock:
+        mine = visitor_hits[ip]
+        while mine and now - mine[0] > 60:
+            mine.popleft()
+        while all_hits and now - all_hits[0] > 86400:
+            all_hits.popleft()
+        if len(mine) >= PER_MINUTE:
+            raise HTTPException(429, "Too many messages. Wait a minute and try again.")
+        if len(all_hits) >= PER_DAY:
+            raise HTTPException(429, "MoodBot has reached today's limit. Try again later.")
+        mine.append(now)
+        all_hits.append(now)
+
 @app.post("/api/chat")
-def chat(req: ChatRequest):
+def chat(req: ChatRequest, request: Request):
+    forwarded = request.headers.get("x-forwarded-for", "")
+    ip = forwarded.split(",")[0].strip() or request.client.host
+    check_quota(ip)
+
     history = [SystemMessage(content=MOODS[req.mood])]
-    for m in req.messages:
+    for m in req.messages[-10:]:          # only the last 10 messages
         cls = HumanMessage if m.role == "user" else AIMessage
-        history.append(cls(content=m.content))
+        history.append(cls(content=m.content[:2000]))  # trim long text
     try:
         reply = model.invoke(history)
     except Exception as e:
